@@ -1,6 +1,7 @@
 """Find, read and summarize Slocum glider binary files."""
 import io
 import re
+import tempfile
 import urllib.request
 import zipfile
 from dataclasses import dataclass, field
@@ -8,6 +9,7 @@ from pathlib import Path
 
 import dbdreader
 import gsw
+import lz4.block
 import numpy as np
 
 CACHE_URL = "https://github.com/SWFSC/standard-glider-files/archive/refs/heads/main.zip"
@@ -78,13 +80,70 @@ class Dive:
         return sum(p.stat().st_size for p in (self.flight, self.science) if p)
 
 
-def read_header(path):
-    """Return the text header of an uncompressed file as a dict."""
-    header = {}
+def lz4_start(block):
+    """Decode as much as possible of an LZ4 block that was cut off.
+
+    The lz4 package refuses such a block, but each part of one only refers back
+    to earlier output, so everything before the cut can still be decoded.
+    """
+    out, i = bytearray(), 0
+
+    def extended(n, i):
+        while n >= 15:
+            n += block[i]
+            i += 1
+            if block[i - 1] != 255:
+                break
+        return n, i
+
+    try:
+        while i < len(block):
+            token = block[i]
+            count, i = extended(token >> 4, i + 1)
+            out += block[i:i + count]
+            i += count
+            offset = block[i] | block[i + 1] << 8
+            count, i = extended(token & 15, i + 2)
+            if not 0 < offset <= len(out):
+                break
+            for _ in range(count + 4):
+                out.append(out[-offset])
+    except IndexError:
+        pass  # reached the cut
+    return bytes(out)
+
+
+def decompress(path, max_blocks=None):
+    """Return (content, whether the file was cut off) for a compressed file.
+
+    The file is a series of blocks, each a two-byte length and then LZ4 data.
+    """
+    content = b""
     with open(path, "rb") as f:
-        for _ in range(14):
-            key, _, value = f.readline(200).decode("latin-1").partition(":")
-            header[key.strip()] = value.strip()
+        while max_blocks is None or max_blocks > 0:
+            length = f.read(2)
+            if not length:
+                break
+            block = f.read(int.from_bytes(length, "big"))
+            try:
+                content += lz4.block.decompress(block, 32 * 1024)
+            except lz4.block.LZ4BlockError:
+                return content + lz4_start(block), True
+            max_blocks = max_blocks and max_blocks - 1
+    return content, False
+
+
+def read_header(path):
+    """Return a file's text header as a dict."""
+    if path.suffix.lower().endswith("cd"):
+        start = decompress(path, max_blocks=1)[0]
+    else:
+        with open(path, "rb") as f:
+            start = f.read(3000)
+    header = {}
+    for line in start.split(b"\n")[:14]:
+        key, _, value = line.decode("latin-1").partition(":")
+        header[key.strip()] = value.strip()
     return header
 
 
@@ -99,25 +158,18 @@ def find_dives(folder):
     name (amlr08-2026-352-0-12.sbd) and compressed (02680012.scd). The header
     holds both names, so all copies end up in one dive.
     """
-    dives, long_names, compressed = {}, {}, []
+    dives = {}
     for path in sorted(Path(folder).iterdir()):
         ext = path.suffix.lower().lstrip(".")
         if ext not in FLIGHT_TYPES + SCIENCE_TYPES or not path.is_file():
             continue
         if path.stat().st_size == 0:
             continue
-        if ext.endswith("cd"):
-            compressed.append((path, ext))
-            continue
         header = read_header(path)
         name = header.get("full_filename") or path.stem
-        long_names[header.get("the8x3_filename", "").lower()] = name
         dive = dives.setdefault(name, Dive(name))
         dive.files[ext] = path
         dive.opened = dive.opened or header.get("fileopen_time", "").replace("_", " ")
-    for path, ext in compressed:
-        name = long_names.get(path.stem.lower(), path.stem)
-        dives.setdefault(name, Dive(name)).files[ext] = path
     return sorted(dives.values(), key=lambda d: natural_key(d.name), reverse=True)
 
 
@@ -149,7 +201,8 @@ class GliderData:
                 if path is None:
                     self.problems.append(f"{dive.name}: no {kind} file in the folder.")
                     continue
-                self._read(path, cache_dir, parts)
+                compressed = path.suffix.lower().endswith("cd")
+                (self._read_compressed if compressed else self._read)(path, cache_dir, parts)
         for name, pieces in parts.items():
             t = np.concatenate([p[0] for p in pieces])
             v = np.concatenate([p[1] for p in pieces])
@@ -187,13 +240,22 @@ class GliderData:
         measured.close()
         commands.close()
 
+    def _read_compressed(self, path, cache_dir, parts):
+        """Read a compressed file, including the intact start of a cut-off one."""
+        content, cut_off = decompress(path)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            plain = Path(folder) / (path.stem + path.suffix[:2] + "bd")
+            plain.write_bytes(content)
+            self._read(plain, cache_dir, parts)
+        if cut_off:
+            self.problems.append(f"{path.name}: the transfer was cut off. Only the part that arrived "
+                                 "can be shown, so the end is missing.")
+
     @staticmethod
     def _explain(error, cache_dir):
         if error.value == dbdreader.DBD_ERROR_CACHE_NOT_FOUND:
             return (f"its cache file is not in {cache_dir}. Update the cache files, "
                     f"then try again. ({error})")
-        if error.value == dbdreader.DBD_ERROR_DECOMPRESSION_ERROR:
-            return "could not be decompressed. It may be a partial transfer."
         return str(error)
 
     def _add_salinity(self):

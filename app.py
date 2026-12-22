@@ -132,7 +132,8 @@ with engineering_tab:
     specs = gd.ENGINEERING + (gd.MORE_ENGINEERING if more else [])
     fig = plots.engineering(data, specs)
     if fig is None:
-        st.info("These files have no engineering data.")
+        st.warning("No engineering plots, because no flight data could be read from the chosen files. "
+                   "They need a flight file (sbd or dbd). See the messages at the top of the page.")
     else:
         st.caption("A diamond marks each recorded command, and the dashed line holds it until the next one. "
                    "Short files (sbd) may record commands only every several minutes, so a step can "

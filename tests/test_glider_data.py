@@ -44,6 +44,22 @@ def test_missing_cache_is_explained(tmp_path):
     assert not data.series and "cache file is not in" in data.problems[0]
 
 
+def test_cut_off_compressed_file_keeps_its_start(tmp_path):
+    folder = next((f for f in FOLDERS if list(f.glob("02680012.scd"))), None)
+    if not folder:
+        pytest.skip("no samples")
+    whole = (folder / "02680012.scd").read_bytes()
+    (tmp_path / "02680012.scd").write_bytes(whole[:20000])
+    dives = gd.find_dives(tmp_path)
+    assert dives[0].name == "amlr08-2026-352-0-12"
+    data = gd.GliderData(dives, CACHE)
+    full = gd.GliderData([gd.Dive("x", {"scd": folder / "02680012.scd"})], CACHE).series["m_depth"]
+    t, depth = data.series["m_depth"]
+    assert 20 < len(t) < len(full[0])
+    assert np.array_equal(depth, full[1][:len(t)])
+    assert any("cut off" in p for p in data.problems)
+
+
 @pytest.mark.parametrize("folder", FOLDERS, ids=lambda p: p.name)
 def test_real_dives(folder):
     dives = gd.find_dives(folder)
